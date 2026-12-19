@@ -75,8 +75,8 @@ static void *my_getLuaState(void *self) {
             g_bridged = YES;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                            dispatch_get_main_queue(), ^{
-                extern void PaoTryStart(void);
-                PaoTryStart();
+                extern void PaoPoll(void);
+                PaoPoll();
             });
         }
     }
@@ -88,49 +88,29 @@ static void *my_getLuaState(void *self) {
 typedef int (*call_1arg_t)(void *stack, const char *name, const char *arg);
 static call_1arg_t g_call = NULL;
 
-void PaoStartDebug(void) {
-    if (!g_stack || !g_call) { PLog(@"通道未就绪 stack=%p call=%p", g_stack, g_call); return; }
-    PLog(@"调用 startLuaDebug(\"127.0.0.1\") ...");
-    int r = g_call(g_stack, "startLuaDebug", "127.0.0.1");
-    PLog(@"startLuaDebug 返回 %d", r);
-    if (r != 0) {
-        PLog(@"失败，可能 PandoraStrLib 未加载。试 require 后重试");
-        // 兜底：先 require("libs/PandoraStrLib") 再调
-        int r2 = g_call(g_stack, "require", "libs/PandoraStrLib");
-        PLog(@"require 返回 %d", r2);
-        r = g_call(g_stack, "startLuaDebug", "127.0.0.1");
-        PLog(@"重试 startLuaDebug 返回 %d", r);
-    }
-}
-
-// ============ 轮询重试 + dofile 探针 ============
-// mobdebug.start() 内部有 if isrunning() then return end，重复调用安全。
-// 同时用 dofile 直接执行 App Documents/pao_probe.lua —— 绕开 require/mobdebug 的路径问题。
-static BOOL g_probed = NO;
-static int g_tries = 0;
-void PaoTryStart(void) {
+// ============ 常驻命令轮询 ============
+// 实测 __call 返回: 1=成功, -1=失败
+// 每 0.5s 看 App Documents/pao_cmd.lua 是否存在; 有就 dofile 执行, 然后删掉。
+static void PaoPoll(void) {
     NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *done = [doc stringByAppendingPathComponent:@"pao_probe_done.txt"];
-    NSString *probe = [doc stringByAppendingPathComponent:@"pao_probe.lua"];
+    NSString *cmd = [doc stringByAppendingPathComponent:@"pao_cmd.lua"];
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-    if ([[NSFileManager defaultManager] fileExistsAtPath:done]) {
-        PLog(@"探针已成功(pao_probe_done.txt 存在) → 停止重试");
-        return;
+    if (g_stack && g_call && [fm fileExistsAtPath:cmd]) {
+        NSString *run = [doc stringByAppendingPathComponent:@"pao_cmd_running.lua"];
+        [fm removeItemAtPath:run error:nil];
+        NSError *e = nil;
+        if ([fm moveItemAtPath:cmd toPath:run error:&e]) {
+            int r = g_call(g_stack, "dofile", [run UTF8String]);
+            PLog(@"dofile(pao_cmd.lua) -> %d", r);
+            [fm removeItemAtPath:run error:nil];
+        } else {
+            PLog(@"move pao_cmd.lua 失败: %@", e);
+        }
     }
 
-    if (!g_probed && g_stack && g_call) {
-        g_probed = YES;
-        int r1 = g_call(g_stack, "dofile", [probe UTF8String]);
-        PLog(@"dofile(pao_probe.lua) -> %d", r1);
-        int r2 = g_call(g_stack, "dofile", "/nonexistent_zzz.lua");
-        PLog(@"dofile(不存在) -> %d", r2);
-    }
-
-    PaoStartDebug();
-    if (++g_tries < 100000) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
-                       dispatch_get_main_queue(), ^{ PaoTryStart(); });
-    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ PaoPoll(); });
 }
 
 // ============ 入口 ============
@@ -148,8 +128,8 @@ static void PaoLuaInit(void) {
     uint32_t *p = (uint32_t *)pGet;
     PLog(@"getLuaState 首 6 指令: %#010x %#010x %#010x %#010x %#010x %#010x",
          p[0], p[1], p[2], p[3], p[4], p[5]);
-    if (p[3] != 0xf9403800) {
-        PLog(@"⚠ 第4条不是 ldr x0,[x8,#0x38] (实际 %#010x)，偏移可能变了", p[3]);
+    if (p[3] != 0xf9401d00) {
+        PLog(@"⚠ 第4条不是 ldr x0,[x8,#0x38] (实际 %#010x)，不是预期的 ldr x0,[x8,#0x38]", p[3]);
     }
 
     if (!MSHookFunction) {
