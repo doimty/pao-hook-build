@@ -121,22 +121,21 @@ static void NAdd(NSString *fmt, ...) {
 
 static BOOL PaoSafeRead(uint64_t addr, void *buf, size_t len) {
     vm_size_t out = 0;
-    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)addr,
-                                              (mach_vm_size_t)len,
-                                              (mach_vm_address_t)(uintptr_t)buf, &out);
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
+                                         (vm_size_t)len, (vm_address_t)(uintptr_t)buf, &out);
     return (kr == KERN_SUCCESS && out == len);
 }
 
 static void PaoDoRegions(void) {
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t size = 0;
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count;
     mach_port_t obj = MACH_PORT_NULL;
     int n = 0;
     while (n < 5000) {
         count = VM_REGION_BASIC_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                           (vm_region_info_t)&info, &count, &obj);
         if (kr != KERN_SUCCESS) break;
         NAdd(@"%016llx %016llx %c%c%c", (unsigned long long)addr, (unsigned long long)size,
@@ -171,8 +170,8 @@ static void PaoDoWrite(uint64_t addr, NSString *hexstr) {
         sscanf([[hexstr substringWithRange:NSMakeRange(i * 2, 2)] UTF8String], "%x", &v);
         buf[i] = (uint8_t)v;
     }
-    kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)addr,
-                                     (vm_offset_t)(uintptr_t)buf, (mach_msg_type_number_t)n);
+    kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr,
+                                (vm_offset_t)(uintptr_t)buf, (mach_msg_type_number_t)n);
     BOOL ok = (kr == KERN_SUCCESS);
     if (ok) {
         uint8_t *chk = malloc(n ? n : 1);
@@ -187,8 +186,8 @@ static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t 
     if (plen == 0 || plen > 32) { NAdd(@"FIND bad pattern"); return; }
     const size_t CHUNK = 4 * 1024 * 1024;
     uint8_t *buf = malloc(CHUNK);
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t size = 0;
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count;
     mach_port_t obj = MACH_PORT_NULL;
@@ -196,7 +195,7 @@ static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t 
     int shown = 0;
     while (buf) {
         count = VM_REGION_BASIC_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                           (vm_region_info_t)&info, &count, &obj);
         if (kr != KERN_SUCCESS) break;
         if (info.protection & VM_PROT_READ) {
