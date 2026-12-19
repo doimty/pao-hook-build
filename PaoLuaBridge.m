@@ -16,6 +16,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <mach/vm_region.h>
+#include <stdlib.h>
 
 // CydiaSubstrate(ellekit) 提供的 hook API
 // 弱链接：包内就是 ellekit 版的 CydiaSubstrate.framework
@@ -102,6 +105,194 @@ static void *my_getLuaState(void *self) {
 typedef int (*call_1arg_t)(void *stack, const char *name, const char *arg);
 static call_1arg_t g_call = NULL;
 
+// ============ 原生内存命令 (Documents/pao_nat.txt -> pao_nat_out.txt) ============
+// 支持: regions | read <hexaddr> <len> | write <hexaddr> <hexbytes> |
+//       find <i32|i64|u32|u64|f32|f64|bytes> <value> [lo] [hi] | findstr <text>
+static NSMutableString *g_natout = nil;
+static void NAdd(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!g_natout) g_natout = [NSMutableString new];
+    [g_natout appendString:s];
+    [g_natout appendString:@"\n"];
+}
+
+static BOOL PaoSafeRead(uint64_t addr, void *buf, size_t len) {
+    vm_size_t out = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)addr,
+                                              (mach_vm_size_t)len,
+                                              (mach_vm_address_t)(uintptr_t)buf, &out);
+    return (kr == KERN_SUCCESS && out == len);
+}
+
+static void PaoDoRegions(void) {
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count;
+    mach_port_t obj = MACH_PORT_NULL;
+    int n = 0;
+    while (n < 5000) {
+        count = VM_REGION_BASIC_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                          (vm_region_info_t)&info, &count, &obj);
+        if (kr != KERN_SUCCESS) break;
+        NAdd(@"%016llx %016llx %c%c%c", (unsigned long long)addr, (unsigned long long)size,
+             (info.protection & VM_PROT_READ) ? 'r' : '-',
+             (info.protection & VM_PROT_WRITE) ? 'w' : '-',
+             (info.protection & VM_PROT_EXECUTE) ? 'x' : '-');
+        addr += size; n++;
+    }
+    NAdd(@"REGIONS %d", n);
+}
+
+static void PaoDoRead(uint64_t addr, uint64_t len) {
+    if (len > 8192) len = 8192;
+    uint8_t *buf = malloc(len ? (size_t)len : 1);
+    if (buf && PaoSafeRead(addr, buf, (size_t)len)) {
+        for (uint64_t i = 0; i < len; i += 16) {
+            NSMutableString *hex = [NSMutableString stringWithString:@""];
+            for (uint64_t j = 0; j < 16 && i + j < len; j++) [hex appendFormat:@"%02x ", buf[i + j]];
+            NAdd(@"%016llx %@", (unsigned long long)(addr + i), hex);
+        }
+    } else {
+        NAdd(@"READ FAILED %016llx", (unsigned long long)addr);
+    }
+    free(buf);
+}
+
+static void PaoDoWrite(uint64_t addr, NSString *hexstr) {
+    NSUInteger n = hexstr.length / 2;
+    uint8_t *buf = malloc(n ? n : 1);
+    for (NSUInteger i = 0; i < n; i++) {
+        unsigned v = 0;
+        sscanf([[hexstr substringWithRange:NSMakeRange(i * 2, 2)] UTF8String], "%x", &v);
+        buf[i] = (uint8_t)v;
+    }
+    kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)addr,
+                                     (vm_offset_t)(uintptr_t)buf, (mach_msg_type_number_t)n);
+    BOOL ok = (kr == KERN_SUCCESS);
+    if (ok) {
+        uint8_t *chk = malloc(n ? n : 1);
+        ok = PaoSafeRead(addr, chk, n) && memcmp(chk, buf, n) == 0;
+        free(chk);
+    }
+    NAdd(@"WRITE %016llx len=%lu kr=%d verify=%d", (unsigned long long)addr, (unsigned long)n, kr, ok);
+    free(buf);
+}
+
+static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t lo, uint64_t hi) {
+    if (plen == 0 || plen > 32) { NAdd(@"FIND bad pattern"); return; }
+    const size_t CHUNK = 4 * 1024 * 1024;
+    uint8_t *buf = malloc(CHUNK);
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count;
+    mach_port_t obj = MACH_PORT_NULL;
+    long long total = 0;
+    int shown = 0;
+    while (buf) {
+        count = VM_REGION_BASIC_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                          (vm_region_info_t)&info, &count, &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (info.protection & VM_PROT_READ) {
+            uint64_t end = addr + size;
+            if (hi == 0 || (addr < hi && end > lo)) {
+                uint64_t start = addr;
+                if (start < lo) start = lo;
+                if (hi && end > hi) end = hi;
+                for (uint64_t p = start; p < end; p += CHUNK) {
+                    size_t n = (size_t)((end - p) < CHUNK ? (end - p) : CHUNK);
+                    if (PaoSafeRead(p, buf, n)) {
+                        for (size_t i = 0; i + plen <= n; i++) {
+                            if (memcmp(buf + i, pat, plen) == 0) {
+                                total++;
+                                if (shown < 300) { NAdd(@"%016llx", (unsigned long long)(p + i)); shown++; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        addr += size;
+    }
+    free(buf);
+    NAdd(@"FIND %@ total=%lld shown=%d", desc, total, shown);
+}
+
+static void PaoNatExec(NSString *content) {
+    NSArray *lines = [content componentsSeparatedByString:@"\n"];
+    for (NSString *line in lines) {
+        NSString *ln = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (ln.length == 0) continue;
+        NSArray *raw = [ln componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSMutableArray *t = [NSMutableArray array];
+        for (NSString *x in raw) if (x.length) [t addObject:x];
+        if (t.count == 0) continue;
+        NSString *op = t[0];
+        if ([op isEqualToString:@"regions"]) {
+            PaoDoRegions();
+        } else if ([op isEqualToString:@"read"] && t.count >= 3) {
+            uint64_t a = strtoull([t[1] UTF8String], NULL, 16);
+            uint64_t l = strtoull([t[2] UTF8String], NULL, 0);
+            PaoDoRead(a, l);
+            NAdd(@"READ %016llx len=%llu", (unsigned long long)a, (unsigned long long)l);
+        } else if ([op isEqualToString:@"write"] && t.count >= 3) {
+            uint64_t a = strtoull([t[1] UTF8String], NULL, 16);
+            PaoDoWrite(a, t[2]);
+        } else if ([op isEqualToString:@"find"] && t.count >= 3) {
+            NSString *ty = t[1], *vs = t[2];
+            uint64_t lo = t.count >= 4 ? strtoull([t[3] UTF8String], NULL, 16) : 0;
+            uint64_t hi = t.count >= 5 ? strtoull([t[4] UTF8String], NULL, 16) : 0;
+            uint8_t pat[32]; size_t plen = 0;
+            if ([ty isEqualToString:@"i32"] || [ty isEqualToString:@"u32"]) {
+                uint32_t v = (uint32_t)strtoll([vs UTF8String], NULL, 0);
+                memcpy(pat, &v, 4); plen = 4;
+            } else if ([ty isEqualToString:@"i64"] || [ty isEqualToString:@"u64"]) {
+                uint64_t v = strtoull([vs UTF8String], NULL, 0);
+                memcpy(pat, &v, 8); plen = 8;
+            } else if ([ty isEqualToString:@"f32"]) {
+                float f = strtof([vs UTF8String], NULL);
+                memcpy(pat, &f, 4); plen = 4;
+            } else if ([ty isEqualToString:@"f64"]) {
+                double d = strtod([vs UTF8String], NULL);
+                memcpy(pat, &d, 8); plen = 8;
+            } else if ([ty isEqualToString:@"bytes"]) {
+                plen = MIN(vs.length / 2, sizeof(pat));
+                for (size_t i = 0; i < plen; i++) {
+                    unsigned v = 0;
+                    sscanf([[vs substringWithRange:NSMakeRange(i * 2, 2)] UTF8String], "%x", &v);
+                    pat[i] = (uint8_t)v;
+                }
+            }
+            PaoDoFind(pat, plen, [NSString stringWithFormat:@"%@ %@", ty, vs], lo, hi);
+        } else if ([op isEqualToString:@"findstr"] && t.count >= 2) {
+            NSData *d = [t[1] dataUsingEncoding:NSUTF8StringEncoding];
+            PaoDoFind((const uint8_t *)d.bytes, d.length, [NSString stringWithFormat:@"str %@", t[1]], 0, 0);
+        } else {
+            NAdd(@"UNKNOWN %@", ln);
+        }
+    }
+}
+
+static void PaoNatPoll(NSString *doc, NSFileManager *fm) {
+    NSString *p = [doc stringByAppendingPathComponent:@"pao_nat.txt"];
+    if (![fm fileExistsAtPath:p]) return;
+    NSString *content = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    [fm removeItemAtPath:p error:nil];
+    if (!content) { PLog(@"pao_nat.txt 读取失败"); return; }
+    g_natout = [NSMutableString new];
+    NAdd(@"t=%@", [NSDate date]);
+    PaoNatExec(content);
+    NSString *outp = [doc stringByAppendingPathComponent:@"pao_nat_out.txt"];
+    [g_natout writeToFile:outp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    PLog(@"nat cmd done (%lu chars)", (unsigned long)g_natout.length);
+    g_natout = nil;
+}
+
 // ============ 常驻命令轮询 ============
 // 实测 __call 返回: 1=成功, -1=失败
 // 每 0.5s 看 App Documents/pao_cmd.lua 是否存在; 有就 dofile 执行, 然后删掉。
@@ -124,6 +315,8 @@ static void PaoPoll(void) {
             PLog(@"move pao_cmd.lua 失败: %@", e);
         }
     }
+
+    PaoNatPoll(doc, fm);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ PaoPoll(); });
