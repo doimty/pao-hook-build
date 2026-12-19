@@ -103,15 +103,34 @@ void PaoStartDebug(void) {
     }
 }
 
-// ============ 轮询重试 ============
-// mobdebug.start() 内部有 if isrunning() then return end，重复调用安全；
-// 连不上会立刻返回，所以每秒重试直到连上（最多 5 分钟）。
+// ============ 轮询重试 + dofile 探针 ============
+// mobdebug.start() 内部有 if isrunning() then return end，重复调用安全。
+// 同时用 dofile 直接执行 App Documents/pao_probe.lua —— 绕开 require/mobdebug 的路径问题。
+static BOOL g_probed = NO;
 static int g_tries = 0;
 void PaoTryStart(void) {
-    if (g_tries++ > 300) { PLog(@"重试 300 次仍未连上，放弃"); return; }
+    NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *done = [doc stringByAppendingPathComponent:@"pao_probe_done.txt"];
+    NSString *probe = [doc stringByAppendingPathComponent:@"pao_probe.lua"];
+
+    if ([[NSFileManager defaultManager] fileExistsAtPath:done]) {
+        PLog(@"探针已成功(pao_probe_done.txt 存在) → 停止重试");
+        return;
+    }
+
+    if (!g_probed && g_stack && g_call) {
+        g_probed = YES;
+        int r1 = g_call(g_stack, "dofile", [probe UTF8String]);
+        PLog(@"dofile(pao_probe.lua) -> %d", r1);
+        int r2 = g_call(g_stack, "dofile", "/nonexistent_zzz.lua");
+        PLog(@"dofile(不存在) -> %d", r2);
+    }
+
     PaoStartDebug();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
-                   dispatch_get_main_queue(), ^{ PaoTryStart(); });
+    if (++g_tries < 100000) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ PaoTryStart(); });
+    }
 }
 
 // ============ 入口 ============
