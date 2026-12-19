@@ -1,0 +1,27 @@
+name: Build PaoLuaBridge
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            PaoLuaBridge.m
+            Makefile
+          sparse-checkout-cone-mode: false
+      - name: Build
+        run: make
+      - name: Info
+        run: |
+          otool -D PaoLuaBridge.dylib
+          file PaoLuaBridge.dylib
+          shasum -a 256 PaoLuaBridge.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PaoLuaBridge-dylib
+          path: PaoLuaBridge.dylib
