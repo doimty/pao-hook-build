@@ -75,8 +75,8 @@ static void *my_getLuaState(void *self) {
             g_bridged = YES;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                            dispatch_get_main_queue(), ^{
-                extern void PaoStartDebug(void);
-                PaoStartDebug();
+                extern void PaoTryStart(void);
+                PaoTryStart();
             });
         }
     }
@@ -101,6 +101,17 @@ void PaoStartDebug(void) {
         r = g_call(g_stack, "startLuaDebug", "127.0.0.1");
         PLog(@"重试 startLuaDebug 返回 %d", r);
     }
+}
+
+// ============ 轮询重试 ============
+// mobdebug.start() 内部有 if isrunning() then return end，重复调用安全；
+// 连不上会立刻返回，所以每秒重试直到连上（最多 5 分钟）。
+static int g_tries = 0;
+void PaoTryStart(void) {
+    if (g_tries++ > 300) { PLog(@"重试 300 次仍未连上，放弃"); return; }
+    PaoStartDebug();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{ PaoTryStart(); });
 }
 
 // ============ 入口 ============
