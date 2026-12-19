@@ -64,6 +64,7 @@ static void *g_stack = NULL;      // CCLuaStack* 实例
 static void *g_L = NULL;          // lua_State*
 static BOOL g_bridged = NO;
 
+static void PaoPoll(void);
 static void *my_getLuaState(void *self) {
     void *L = g_orig_getLuaState(self);
     if (!g_stack && self) {
@@ -75,7 +76,6 @@ static void *my_getLuaState(void *self) {
             g_bridged = YES;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                            dispatch_get_main_queue(), ^{
-                extern void PaoPoll(void);
                 PaoPoll();
             });
         }
