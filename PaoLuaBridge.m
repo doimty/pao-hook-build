@@ -294,19 +294,26 @@ static void PaoNatExec(NSString *content) {
     }
 }
 
+static volatile int g_natbusy = 0;
+
 static void PaoNatPoll(NSString *doc, NSFileManager *fm) {
     NSString *p = [doc stringByAppendingPathComponent:@"pao_nat.txt"];
     if (![fm fileExistsAtPath:p]) return;
+    if (g_natbusy) return;
+    g_natbusy = 1;
     NSString *content = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
     [fm removeItemAtPath:p error:nil];
-    if (!content) { PLog(@"pao_nat.txt 读取失败"); return; }
-    g_natout = [NSMutableString new];
-    NAdd(@"t=%@", [NSDate date]);
-    PaoNatExec(content);
-    NSString *outp = [doc stringByAppendingPathComponent:@"pao_nat_out.txt"];
-    [g_natout writeToFile:outp atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    PLog(@"nat cmd done (%lu chars)", (unsigned long)g_natout.length);
-    g_natout = nil;
+    if (!content) { PLog(@"pao_nat.txt 读取失败"); g_natbusy = 0; return; }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        g_natout = [NSMutableString new];
+        NAdd(@"t=%@", [NSDate date]);
+        PaoNatExec(content);
+        NSString *outp = [doc stringByAppendingPathComponent:@"pao_nat_out.txt"];
+        [g_natout writeToFile:outp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        PLog(@"nat cmd done (%lu chars)", (unsigned long)g_natout.length);
+        g_natout = nil;
+        g_natbusy = 0;
+    });
 }
 
 // ============ 常驻命令轮询 ============
