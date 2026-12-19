@@ -136,6 +136,7 @@ static void PaoDoRegions(void) {
         count = VM_REGION_BASIC_INFO_COUNT_64;
         kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                           (vm_region_info_t)&info, &count, &obj);
+        if (obj != MACH_PORT_NULL) { mach_port_deallocate(mach_task_self(), obj); obj = MACH_PORT_NULL; }
         if (kr != KERN_SUCCESS) break;
         NAdd(@"%016llx %016llx %c%c%c", (unsigned long long)addr, (unsigned long long)size,
              (info.protection & VM_PROT_READ) ? 'r' : '-',
@@ -196,6 +197,7 @@ static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t 
         count = VM_REGION_BASIC_INFO_COUNT_64;
         kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                                           (vm_region_info_t)&info, &count, &obj);
+        if (obj != MACH_PORT_NULL) { mach_port_deallocate(mach_task_self(), obj); obj = MACH_PORT_NULL; }
         if (kr != KERN_SUCCESS) break;
         if (info.protection & VM_PROT_READ) {
             uint64_t end = addr + size;
@@ -305,6 +307,7 @@ static void PaoNatPoll(NSString *doc, NSFileManager *fm) {
     [fm removeItemAtPath:p error:nil];
     if (!content) { PLog(@"pao_nat.txt 读取失败"); g_natbusy = 0; return; }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+      @autoreleasepool {
         g_natout = [NSMutableString new];
         NAdd(@"t=%@", [NSDate date]);
         PaoNatExec(content);
@@ -313,6 +316,7 @@ static void PaoNatPoll(NSString *doc, NSFileManager *fm) {
         PLog(@"nat cmd done (%lu chars)", (unsigned long)g_natout.length);
         g_natout = nil;
         g_natbusy = 0;
+      }
     });
 }
 
