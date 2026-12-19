@@ -209,7 +209,24 @@ static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t 
                         for (size_t i = 0; i + plen <= n; i++) {
                             if (memcmp(buf + i, pat, plen) == 0) {
                                 total++;
-                                if (shown < 300) { NAdd(@"%016llx", (unsigned long long)(p + i)); shown++; }
+                                if (shown < 300) {
+                                    NAdd(@"%016llx", (unsigned long long)(p + i));
+                                    if (shown < 12) {
+                                        uint8_t ctx[64];
+                                        uint64_t ca = (p + i >= 32) ? (p + i - 32) : 0;
+                                        if (PaoSafeRead(ca, ctx, 64)) {
+                                            NSMutableString *h = [NSMutableString string];
+                                            NSMutableString *a = [NSMutableString string];
+                                            for (int k = 0; k < 64; k++) {
+                                                [h appendFormat:@"%02x ", ctx[k]];
+                                                char ch = (char)ctx[k];
+                                                [a appendFormat:@"%c", (ch >= 32 && ch < 127) ? ch : '.'];
+                                            }
+                                            NAdd(@"  @%016llx %@|%@|", (unsigned long long)ca, h, a);
+                                        }
+                                    }
+                                    shown++;
+                                }
                             }
                         }
                     }
