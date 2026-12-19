@@ -65,8 +65,22 @@ static void *g_L = NULL;          // lua_State*
 static BOOL g_bridged = NO;
 
 static void PaoPoll(void);
+
+// 记录所有见到的 CCLuaStack 实例（CCLuaEngine::getLuaStack 可能不止一个）
+#define PAO_MAX_STACKS 8
+static void *g_stacks[PAO_MAX_STACKS];
+static int g_nstacks = 0;
+
 static void *my_getLuaState(void *self) {
     void *L = g_orig_getLuaState(self);
+    if (self) {
+        BOOL seen = NO;
+        for (int i = 0; i < g_nstacks; i++) if (g_stacks[i] == self) { seen = YES; break; }
+        if (!seen && g_nstacks < PAO_MAX_STACKS) {
+            g_stacks[g_nstacks++] = self;
+            PLog(@"发现 CCLuaStack #%d self=%p lua_State=%p", g_nstacks, self, L);
+        }
+    }
     if (!g_stack && self) {
         g_stack = self;
         g_L = L;
@@ -96,13 +110,15 @@ static void PaoPoll(void) {
     NSString *cmd = [doc stringByAppendingPathComponent:@"pao_cmd.lua"];
     NSFileManager *fm = [NSFileManager defaultManager];
 
-    if (g_stack && g_call && [fm fileExistsAtPath:cmd]) {
+    if (g_call && g_nstacks > 0 && [fm fileExistsAtPath:cmd]) {
         NSString *run = [doc stringByAppendingPathComponent:@"pao_cmd_running.lua"];
         [fm removeItemAtPath:run error:nil];
         NSError *e = nil;
         if ([fm moveItemAtPath:cmd toPath:run error:&e]) {
-            int r = g_call(g_stack, "dofile", [run UTF8String]);
-            PLog(@"dofile(pao_cmd.lua) -> %d", r);
+            for (int i = 0; i < g_nstacks; i++) {
+                int r = g_call(g_stacks[i], "dofile", [run UTF8String]);
+                PLog(@"dofile(pao_cmd.lua) stack#%d %p -> %d", i + 1, g_stacks[i], r);
+            }
             [fm removeItemAtPath:run error:nil];
         } else {
             PLog(@"move pao_cmd.lua 失败: %@", e);
