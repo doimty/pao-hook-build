@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <mach/vm_region.h>
+#include <mach/mach_vm.h>
 #include <stdlib.h>
 
 // CydiaSubstrate(ellekit) 提供的 hook API
