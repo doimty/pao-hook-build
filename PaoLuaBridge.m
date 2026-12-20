@@ -1,10 +1,10 @@
 // PaoLuaBridge.m — 天天酷跑(com.tencent.pao) Lua 通道
 // 原理：
-//   1) hook CCLuaStack::getLuaState，第一次调用时保存 CCLuaStack* 实例
-//   2) 从 stack+0x38 取 lua_State*
-//   3) 调 LuaHelper::__call<const char*>(stack, "startLuaDebug", "127.0.0.1")
-//      → PandoraIsDebug() 恒返回 1 → mobdebug.start("127.0.0.1") :8172
-//   4) iSH 侧跑 pao_dbg.lua 接收，即可执行任意 Lua
+//   1) hook CCLuaStack::getLuaState，记录见到的 CCLuaStack* 实例
+//   2) 主线程每 0.5s 看 Documents/pao_cmd.lua，有就用
+//      LuaHelper::__call<const char*>(stack, "dofile", path) 执行后删掉
+//   3) Documents/pao_nat.txt：原生内存命令，后台线程执行，结果写 pao_nat_out.txt
+//   只适配 1.0.141：版本或指令特征不符时不 hook，只写日志。
 //
 // 注入方式：TrollFools（与原 PaoFreeReward/NotShake 相同）
 
@@ -19,6 +19,9 @@
 #include <mach/mach.h>
 #include <mach/vm_region.h>
 #include <stdlib.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <time.h>
 
 // CydiaSubstrate(ellekit) 提供的 hook API
 // 弱链接：包内就是 ellekit 版的 CydiaSubstrate.framework
@@ -27,24 +30,30 @@ extern void MSHookFunction(void *symbol, void *replace, void **result);
 
 // ============ 静态分析得到的偏移(相对 BreezeGame 主二进制 __TEXT) ============
 #define OFF_GETLUASTATE   0x006b9f94ULL   // __ZN7pandora10CCLuaStack11getLuaStateEv
-#define OFF_LUAHELPER_CALL 0x006bd4e8ULL  // __ZN9LuaHelper6__callILb0EJPKcEEEiPN7pandora10CCLuaStackES2_DpT0_
+#define OFF_LUAHELPER_CALL 0x006bd4e8ULL
+#define PAO_EXPECT_VERSION @"1.0.141"  // __ZN9LuaHelper6__callILb0EJPKcEEEiPN7pandora10CCLuaStackES2_DpT0_
 
 // Lua 5.1 C API(静态链接，无符号) —— 后面用特征码定位，先留结构
 // 现在走 __call 就够用，不需要
 
 // ============ 日志 ============
+// 多线程都会打日志(渲染线程/主线程/后台 nat)，用锁串行化
 static FILE *g_logfp = NULL;
+static os_unfair_lock g_loglock = OS_UNFAIR_LOCK_INIT;
 static void PLog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"[PaoLua] %@", s);
+    const char *u = [s UTF8String];
+    os_unfair_lock_lock(&g_loglock);
     if (!g_logfp) {
         NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
         NSString *f = [doc stringByAppendingPathComponent:@"paolua.log"];
         g_logfp = fopen([f UTF8String], "a");
     }
-    if (g_logfp) { fprintf(g_logfp, "%s\n", [s UTF8String]); fflush(g_logfp); }
+    if (g_logfp && u) { fprintf(g_logfp, "%s\n", u); fflush(g_logfp); }
+    os_unfair_lock_unlock(&g_loglock);
 }
 
 // ============ 找主二进制基址 ============
@@ -63,41 +72,65 @@ static uintptr_t find_base(void) {
 // ============ hook getLuaState ============
 typedef void *(*getLuaState_t)(void *self);
 static getLuaState_t g_orig_getLuaState = NULL;
-static void *g_stack = NULL;      // CCLuaStack* 实例
-static void *g_L = NULL;          // lua_State*
-static BOOL g_bridged = NO;
+static atomic_int g_bridged = 0;
 
 static void PaoPoll(void);
 
 // 记录所有见到的 CCLuaStack 实例（CCLuaEngine::getLuaStack 可能不止一个）
+// 实例可能被销毁(切场景重建 LuaEngine)，所以记 lua_State 和最后一次被调用的时间：
+// lua_State 变了说明旧实例已不可信；只对最近 PAO_STACK_FRESH 秒内还在用的实例 dofile，
+// 避免对悬空指针调用 __call。
 #define PAO_MAX_STACKS 8
-static void *g_stacks[PAO_MAX_STACKS];
+#define PAO_STACK_FRESH 10.0
+typedef struct { void *self; void *L; double last; } PaoStack;
+static PaoStack g_stacks[PAO_MAX_STACKS];
 static int g_nstacks = 0;
+static os_unfair_lock g_stacklock = OS_UNFAIR_LOCK_INIT;
+
+static double PaoNow(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 
 static void *my_getLuaState(void *self) {
     void *L = g_orig_getLuaState(self);
-    if (self) {
-        BOOL seen = NO;
-        for (int i = 0; i < g_nstacks; i++) if (g_stacks[i] == self) { seen = YES; break; }
-        if (!seen && g_nstacks < PAO_MAX_STACKS) {
-            g_stacks[g_nstacks++] = self;
-            PLog(@"发现 CCLuaStack #%d self=%p lua_State=%p", g_nstacks, self, L);
+    if (!self) return L;
+    double now = PaoNow();
+    int idx = -1, isNew = 0, changed = 0;
+    os_unfair_lock_lock(&g_stacklock);
+    for (int i = 0; i < g_nstacks; i++) if (g_stacks[i].self == self) { idx = i; break; }
+    if (idx < 0) {
+        if (g_nstacks < PAO_MAX_STACKS) idx = g_nstacks++;
+        else { // 满了：替换最久没用的
+            idx = 0;
+            for (int i = 1; i < g_nstacks; i++) if (g_stacks[i].last < g_stacks[idx].last) idx = i;
         }
+        g_stacks[idx].self = self; g_stacks[idx].L = L; isNew = 1;
+    } else if (g_stacks[idx].L != L) {
+        g_stacks[idx].L = L; changed = 1;
     }
-    if (!g_stack && self) {
-        g_stack = self;
-        g_L = L;
-        PLog(@"拿到 CCLuaStack=%p  lua_State=%p", self, L);
-        // 首次拿到就尝试建立通道(延迟到主线程，避免在渲染线程里做网络)
-        if (!g_bridged) {
-            g_bridged = YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
-                           dispatch_get_main_queue(), ^{
-                PaoPoll();
-            });
-        }
+    g_stacks[idx].last = now;
+    os_unfair_lock_unlock(&g_stacklock);
+    // 日志只在状态变化时打，getLuaState 每帧都会被调
+    if (isNew) PLog(@"发现 CCLuaStack slot#%d self=%p lua_State=%p", idx + 1, self, L);
+    if (changed) PLog(@"CCLuaStack %p 的 lua_State 变为 %p", self, L);
+    if (atomic_exchange(&g_bridged, 1) == 0) {
+        // 首次拿到实例后在主线程启动轮询
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ PaoPoll(); });
     }
     return L;
+}
+
+// 取出最近仍在使用的实例(主线程调用)
+static int PaoFreshStacks(void **out, int max) {
+    double now = PaoNow();
+    int n = 0;
+    os_unfair_lock_lock(&g_stacklock);
+    for (int i = 0; i < g_nstacks && n < max; i++)
+        if (now - g_stacks[i].last <= PAO_STACK_FRESH) out[n++] = g_stacks[i].self;
+    os_unfair_lock_unlock(&g_stacklock);
+    return n;
 }
 
 // ============ 调 startLuaDebug ============
@@ -116,6 +149,29 @@ static void NAdd(NSString *fmt, ...) {
     if (!g_natout) g_natout = [NSMutableString new];
     [g_natout appendString:s];
     [g_natout appendString:@"\n"];
+}
+
+// 解析十六进制串(允许空格以外的分隔被忽略)，奇数位/非法字符返回 -1
+static long PaoParseHex(NSString *hs, uint8_t *out, size_t cap) {
+    const char *c = [hs UTF8String];
+    if (!c) return -1;
+    size_t len = strlen(c);
+    if (len % 2) return -1;
+    size_t n = len / 2;
+    if (n > cap) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char ch = c[i * 2 + k]; int d;
+            if (ch >= '0' && ch <= '9') d = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') d = ch - 'a' + 10;
+            else if (ch >= 'A' && ch <= 'F') d = ch - 'A' + 10;
+            else return -1;
+            v = v * 16 + d;
+        }
+        out[i] = (uint8_t)v;
+    }
+    return (long)n;
 }
 
 static BOOL PaoSafeRead(uint64_t addr, void *buf, size_t len) {
@@ -163,29 +219,24 @@ static void PaoDoRead(uint64_t addr, uint64_t len) {
 }
 
 static void PaoDoWrite(uint64_t addr, NSString *hexstr) {
-    NSUInteger n = hexstr.length / 2;
-    uint8_t *buf = malloc(n ? n : 1);
-    for (NSUInteger i = 0; i < n; i++) {
-        unsigned v = 0;
-        sscanf([[hexstr substringWithRange:NSMakeRange(i * 2, 2)] UTF8String], "%x", &v);
-        buf[i] = (uint8_t)v;
-    }
+    uint8_t buf[4096];
+    long sn = PaoParseHex(hexstr, buf, sizeof(buf));
+    if (sn <= 0 || addr == 0) { NAdd(@"WRITE bad args %016llx %@", (unsigned long long)addr, hexstr); return; }
+    size_t n = (size_t)sn;
     kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr,
                                 (vm_offset_t)(uintptr_t)buf, (mach_msg_type_number_t)n);
     BOOL ok = (kr == KERN_SUCCESS);
     if (ok) {
-        uint8_t *chk = malloc(n ? n : 1);
+        uint8_t chk[4096];
         ok = PaoSafeRead(addr, chk, n) && memcmp(chk, buf, n) == 0;
-        free(chk);
     }
     NAdd(@"WRITE %016llx len=%lu kr=%d verify=%d", (unsigned long long)addr, (unsigned long)n, kr, ok);
-    free(buf);
 }
 
 static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t lo, uint64_t hi) {
     if (plen == 0 || plen > 32) { NAdd(@"FIND bad pattern"); return; }
     const size_t CHUNK = 4 * 1024 * 1024;
-    uint8_t *buf = malloc(CHUNK);
+    uint8_t *buf = malloc(CHUNK + 32);
     vm_address_t addr = 0;
     vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
@@ -205,11 +256,19 @@ static void PaoDoFind(const uint8_t *pat, size_t plen, NSString *desc, uint64_t 
                 uint64_t start = addr;
                 if (start < lo) start = lo;
                 if (hi && end > hi) end = hi;
+                // 每块多读 plen-1 字节，跨块边界的命中不会漏
                 for (uint64_t p = start; p < end; p += CHUNK) {
-                    size_t n = (size_t)((end - p) < CHUNK ? (end - p) : CHUNK);
-                    if (PaoSafeRead(p, buf, n)) {
-                        for (size_t i = 0; i + plen <= n; i++) {
-                            if (memcmp(buf + i, pat, plen) == 0) {
+                    uint64_t want = CHUNK + plen - 1;
+                    size_t n = (size_t)((end - p) < want ? (end - p) : want);
+                    if (n >= plen && PaoSafeRead(p, buf, n)) {
+                        const uint8_t *q = buf, *bend = buf + n;
+                        while ((size_t)(bend - q) >= plen) {
+                            const uint8_t *m = memmem(q, (size_t)(bend - q), pat, plen);
+                            if (!m) break;
+                            size_t i = (size_t)(m - buf);
+                            q = m + 1;
+                            if (i >= CHUNK) break; // 属于下一块，留给下一轮
+                            {
                                 total++;
                                 if (shown < 300) {
                                     NAdd(@"%016llx", (unsigned long long)(p + i));
@@ -279,30 +338,30 @@ static void PaoNatExec(NSString *content) {
                 double d = strtod([vs UTF8String], NULL);
                 memcpy(pat, &d, 8); plen = 8;
             } else if ([ty isEqualToString:@"bytes"]) {
-                plen = MIN(vs.length / 2, sizeof(pat));
-                for (size_t i = 0; i < plen; i++) {
-                    unsigned v = 0;
-                    sscanf([[vs substringWithRange:NSMakeRange(i * 2, 2)] UTF8String], "%x", &v);
-                    pat[i] = (uint8_t)v;
-                }
+                long n = PaoParseHex(vs, pat, sizeof(pat));
+                plen = n > 0 ? (size_t)n : 0;
+            } else {
+                NAdd(@"FIND unknown type %@", ty);
+                continue;
             }
             PaoDoFind(pat, plen, [NSString stringWithFormat:@"%@ %@", ty, vs], lo, hi);
         } else if ([op isEqualToString:@"findstr"] && t.count >= 2) {
-            NSData *d = [t[1] dataUsingEncoding:NSUTF8StringEncoding];
-            PaoDoFind((const uint8_t *)d.bytes, d.length, [NSString stringWithFormat:@"str %@", t[1]], 0, 0);
+            // 取 findstr 后整行(允许空格)
+            NSString *txt = [[ln substringFromIndex:7] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            NSData *d = [txt dataUsingEncoding:NSUTF8StringEncoding];
+            PaoDoFind((const uint8_t *)d.bytes, d.length, [NSString stringWithFormat:@"str %@", txt], 0, 0);
         } else {
             NAdd(@"UNKNOWN %@", ln);
         }
     }
 }
 
-static volatile int g_natbusy = 0;
+static atomic_int g_natbusy = 0;
 
 static void PaoNatPoll(NSString *doc, NSFileManager *fm) {
     NSString *p = [doc stringByAppendingPathComponent:@"pao_nat.txt"];
     if (![fm fileExistsAtPath:p]) return;
-    if (g_natbusy) return;
-    g_natbusy = 1;
+    if (atomic_exchange(&g_natbusy, 1)) return; // 上一条还在跑，下轮再取
     NSString *content = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
     [fm removeItemAtPath:p error:nil];
     if (!content) { PLog(@"pao_nat.txt 读取失败"); g_natbusy = 0; return; }
@@ -328,14 +387,16 @@ static void PaoPoll(void) {
     NSString *cmd = [doc stringByAppendingPathComponent:@"pao_cmd.lua"];
     NSFileManager *fm = [NSFileManager defaultManager];
 
-    if (g_call && g_nstacks > 0 && [fm fileExistsAtPath:cmd]) {
+    void *stacks[PAO_MAX_STACKS];
+    int ns = g_call ? PaoFreshStacks(stacks, PAO_MAX_STACKS) : 0;
+    if (ns > 0 && [fm fileExistsAtPath:cmd]) {
         NSString *run = [doc stringByAppendingPathComponent:@"pao_cmd_running.lua"];
         [fm removeItemAtPath:run error:nil];
         NSError *e = nil;
         if ([fm moveItemAtPath:cmd toPath:run error:&e]) {
-            for (int i = 0; i < g_nstacks; i++) {
-                int r = g_call(g_stacks[i], "dofile", [run UTF8String]);
-                PLog(@"dofile(pao_cmd.lua) stack#%d %p -> %d", i + 1, g_stacks[i], r);
+            for (int i = 0; i < ns; i++) {
+                int r = g_call(stacks[i], "dofile", [run fileSystemRepresentation]);
+                PLog(@"dofile(pao_cmd.lua) stack %p -> %d", stacks[i], r);
             }
             [fm removeItemAtPath:run error:nil];
         } else {
@@ -352,7 +413,12 @@ static void PaoPoll(void) {
 // ============ 入口 ============
 __attribute__((constructor))
 static void PaoLuaInit(void) {
-    PLog(@"=== PaoLuaBridge loaded uid=%d ===", getuid());
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    PLog(@"=== PaoLuaBridge loaded uid=%d ver=%@ ===", getuid(), ver);
+    if (![ver isEqualToString:PAO_EXPECT_VERSION]) {
+        PLog(@"版本不是 %@，偏移不适用，不 hook", PAO_EXPECT_VERSION);
+        return;
+    }
     g_base = find_base();
     PLog(@"BreezeGame base = %p", (void *)g_base);
     if (!g_base) { PLog(@"找不到主二进制，退出"); return; }
@@ -364,8 +430,10 @@ static void PaoLuaInit(void) {
     uint32_t *p = (uint32_t *)pGet;
     PLog(@"getLuaState 首 6 指令: %#010x %#010x %#010x %#010x %#010x %#010x",
          p[0], p[1], p[2], p[3], p[4], p[5]);
+    // 特征不符就不 hook：hook 错地址必崩
     if (p[3] != 0xf9401d00) {
-        PLog(@"⚠ 第4条不是 ldr x0,[x8,#0x38] (实际 %#010x)，不是预期的 ldr x0,[x8,#0x38]", p[3]);
+        PLog(@"第4条不是 ldr x0,[x8,#0x38] (实际 %#010x)，不 hook", p[3]);
+        return;
     }
 
     if (!MSHookFunction) {

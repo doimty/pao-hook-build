@@ -9,31 +9,34 @@
 |---|---|
 | [01-镜像布局.md](01-镜像布局.md) | Mach-O 段布局、基址换算、工具坑 |
 | [02-全局对象.md](02-全局对象.md) | GameMgr / GameData / GUIManager / NetworkOpManager 的单例地址与结构 |
-| [03-DebugGUI.md](03-DebugGUI.md) | `DebugGUI<T>` 旋转 key 加密容器 + 全局表解码公式（核心） |
-| [04-结算链路.md](04-结算链路.md) | 结局码全表、`cmd 400`、`+0xac4` 星级、结果界面 |
-| [05-网络协议.md](05-网络协议.md) | 发包函数、cmd 目录、Req* 桩、请求体逐字节差异 |
-| [06-关卡任务进度.md](06-关卡任务进度.md) | 关卡内任务计数、累加点、观测量 |
-| [07-UI与消息.md](07-UI与消息.md) | GUIManager 广播、`(9,41)` 结算消息、监听者 |
-| [08-实测结论.md](08-实测结论.md) | 哪些改写有效、哪些会触发「结算异常」、为什么 |
+| [03-DebugGUI容器.md](03-DebugGUI容器.md) | `DebugGUI<T>` 旋转 key 容器 + 全局表解码公式（核心） |
+| [04-网络协议.md](04-网络协议.md) | 发包函数、cmd 目录、请求体差异 |
+| [05-结算链路.md](05-结算链路.md) | 结局码、`cmd 400`、`+0xac4` 星级、结果界面 |
+| [06-失败记录.md](06-失败记录.md) | 试过但失败的路径和原因 |
+| [07-脚本说明.md](07-脚本说明.md) | `scripts/` 下各 Frida 脚本的用法 |
 
 ## 脚本
 
 | 文件 | 作用 |
 |---|---|
-| `scripts/pao_probe.py` | 一体化观测：发包 / 结局码 / `(9,41)` / 星级，全只读 |
-| `scripts/pao_debuggui_trace.py` | DebugGUI 全量读写追踪，标注归属对象 |
-| `scripts/pao_slotdiff.py` | 进度槽数组周期解码 + diff，找关卡内计数 |
-| `scripts/pao_lua.py` | 单次 Lua 执行器（attach 后投主线程执行）|
+| `scripts/pao_net_watch2.py` | 发包嗅探（cmd / len / payload，大包落盘） |
+| `scripts/pao_trace2.py` | DebugGUI 全量读写追踪 |
+| `scripts/pao_res_ui.py` | 结果界面观测 |
+| `scripts/pao_auto.py` | 守候 BreezeGame 启动后自动挂载观测 |
+
+## 注入 dylib：PaoLuaBridge
+
+仓库根目录 `PaoLuaBridge.m`，推 main 由 Actions 编出 `PaoLuaBridge.dylib`，用 TrollFools 注入。只适配 1.0.141，版本或指令特征不符时不 hook。
+
+| App Documents 下的文件 | 作用 |
+|---|---|
+| `pao_cmd.lua` | 主线程每 0.5s 检查，存在就对最近 10 秒内仍在用的 CCLuaStack 执行 `dofile`，然后删除 |
+| `pao_nat.txt` | 原生内存命令（`regions` / `read <hex> <len>` / `write <hex> <hexbytes>` / `find <type> <value> [lo] [hi]` / `findstr <text>`），后台线程执行，结果写 `pao_nat_out.txt` |
+| `paolua.log` | 日志 |
 
 ## 样本
 
-`pkts/` 下是实测抓到的 `cmd 400` 请求体（12,623 字节），可复现差异分析：
-
-| 文件 | 场景 |
-|---|---|
-| `cmd400_success.bin` | 完美闯关（09:17）|
-| `cmd400_fail.bin` | 闯关失败（09:21）|
-| `cmd400_fail_patched.bin` | 失败局按成功局字节改写后（09:34）|
+`samples/` 下是实测抓到的 `cmd 400` 请求体（12,623 字节），说明见 [samples/README.md](../samples/README.md)。
 
 ## 关键结论（先看这个）
 
